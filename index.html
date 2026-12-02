@@ -24,11 +24,12 @@
 <h1>Merge by date</h1>
 <p>Combine photos, scans and PDFs into <b>one PDF ordered by date</b>. Everything runs in your browser – no files are uploaded.</p>
 
-<div id="drop">Drop files here or click to choose (JPG, PNG, WebP, GIF, BMP, PDF)</div>
-<input id="file" type="file" multiple accept="image/*,application/pdf" hidden>
+<div id="drop">Drop files here or click to choose (PDF, Word .docx, images, .txt)</div>
+<input id="file" type="file" multiple accept="image/*,application/pdf,.pdf,.docx,.txt,.md,.csv,.log" hidden>
 
 <div class="opts">
-  <label><input type="checkbox" id="ocr" checked> Read dates from document text (OCR, slower)</label>
+  <label>Sort by <select id="sortby"><option value="date">Date</option><option value="name">File name</option><option value="added">Order added</option></select></label>
+  <label><input type="checkbox" id="ocr" checked> OCR images/scans for dates (slower)</label>
   <label><input type="checkbox" id="desc"> Newest first</label>
   <button id="clear">Clear</button>
 </div>
@@ -39,11 +40,14 @@
   <tbody></tbody>
 </table>
 <button id="build" class="primary" disabled>Download merged PDF</button>
-<p><small>Date priority: date in file name → date read from the document (OCR; first plausible date, 2000 or later, not in the future) → last-modified time. Edit any date to fix the order. Pages are rasterised, so text in input PDFs is not selectable in the output.</small></p>
+<p><small>Date priority: date in file name → date in the document text (Word, text PDFs, .txt) → OCR for photos/scans → last-modified time. Only the first plausible date (2000 or later, not in the future) is used. Edit any date to fix the order. Pages are rasterised, so text in input PDFs is not selectable in the output.</small></p>
 
 <script src="https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/docx-preview@0.3.3/dist/docx-preview.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
 <script>
 pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
 const MAX = 2480;
@@ -77,12 +81,57 @@ function toCanvas(src, w, h) {
   g.drawImage(src, 0, 0, c.width, c.height);
   return c;
 }
-async function readPages(file) {
+const isPdf = f => f.type === 'application/pdf' || /\.pdf$/i.test(f.name);
+const isDocx = f => /\.docx$/i.test(f.name);
+const isText = f => /\.(txt|md|csv|log)$/i.test(f.name) || f.type === 'text/plain';
+const isImage = f => f.type.startsWith('image/');
+
+// Render a DOM element to a canvas scaled so its longest side is ~MAX px
+async function elToCanvas(el) {
+  const r = el.getBoundingClientRect();
+  return html2canvas(el, { backgroundColor: '#fff', scale: Math.min(3, MAX / Math.max(r.width, r.height)), logging: false });
+}
+async function renderHtml(build) {
+  const host = document.createElement('div');
+  host.style.cssText = 'position:fixed;left:-20000px;top:0;background:#fff';
+  document.body.appendChild(host);
+  try { return await build(host); } finally { host.remove(); }
+}
+async function readDocx(file) {
+  return renderHtml(async host => {
+    await docx.renderAsync(await file.arrayBuffer(), host, null, { inWrapper: false, ignoreWidth: false, ignoreHeight: false, breakPages: true });
+    const secs = [...host.querySelectorAll('section.docx')];
+    const els = secs.length ? secs : [host];
+    const pages = [];
+    for (const el of els) pages.push(await elToCanvas(el));
+    return { pages, text: host.innerText };
+  });
+}
+async function readText(file) {
+  const text = await file.text();
+  const LINES = 60, lines = text.replace(/\t/g, '    ').split(/\r?\n/).flatMap(l => l.match(/.{1,95}/g) || ['']);
   const pages = [];
-  if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
+  for (let i = 0; i < Math.max(lines.length, 1); i += LINES) {
+    const pages_el = await renderHtml(async host => {
+      const pre = document.createElement('pre');
+      pre.style.cssText = 'width:794px;height:1123px;box-sizing:border-box;margin:0;padding:60px;font:13px/1.5 Consolas,monospace;background:#fff;color:#000;overflow:hidden';
+      pre.textContent = lines.slice(i, i + LINES).join('\n');
+      host.appendChild(pre);
+      return elToCanvas(pre);
+    });
+    pages.push(pages_el);
+  }
+  return { pages, text };
+}
+async function readPages(file) {
+  const pages = []; let text = '';
+  if (isDocx(file)) return readDocx(file);
+  if (isText(file)) return readText(file);
+  if (isPdf(file)) {
     const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
     for (let i = 1; i <= pdf.numPages; i++) {
       const p = await pdf.getPage(i);
+      if (i <= 3) text += (await p.getTextContent()).items.map(x => x.str).join(' ') + '\n';
       const base = p.getViewport({ scale: 1 });
       const vp = p.getViewport({ scale: MAX / Math.max(base.width, base.height) });
       const c = document.createElement('canvas'); c.width = Math.round(vp.width); c.height = Math.round(vp.height);
@@ -94,7 +143,7 @@ async function readPages(file) {
     const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
     pages.push(toCanvas(bmp, bmp.width, bmp.height));
   }
-  return pages;
+  return { pages, text };
 }
 async function ocrText(canvas) {
   if (!ocrWorker) ocrWorker = await Tesseract.createWorker('eng');
@@ -103,14 +152,18 @@ async function ocrText(canvas) {
 
 async function addFiles(list) {
   const useOcr = $('ocr').checked;
-  const files = [...list].filter(f => f.type.startsWith('image/') || f.type === 'application/pdf' || /\.pdf$/i.test(f.name));
+  const all = [...list];
+  const files = all.filter(f => isImage(f) || isPdf(f) || isDocx(f) || isText(f));
+  const skipped = all.filter(f => !files.includes(f)).map(f => f.name);
+  if (skipped.length) alert(`Unsupported, skipped: ${skipped.join(', ')}\n(Old .doc files: open in Word and save as .docx or PDF first.)`);
   for (let n = 0; n < files.length; n++) {
     const f = files[n];
     $('status').textContent = `Reading ${f.name} (${n + 1}/${files.length})…`;
     try {
-      const pages = await readPages(f);
+      const { pages, text } = await readPages(f);
       let date = findDates(f.name)[0], source = 'filename';
-      if (!date && useOcr) {
+      if (!date) { date = findDates(text)[0]; source = 'text'; }
+      if (!date && useOcr && isImage(f) || !date && useOcr && isPdf(f) && text.trim().length < 20) {
         $('status').textContent = `OCR ${f.name} (${n + 1}/${files.length})…`;
         date = findDates(await ocrText(pages[0]))[0]; source = 'ocr';
       }
@@ -122,8 +175,10 @@ async function addFiles(list) {
   render();
 }
 function sorted() {
-  const k = $('desc').checked ? -1 : 1;
-  return [...docs].sort((a, b) => k * (a.date - b.date) || a.id - b.id);
+  const k = $('desc').checked ? -1 : 1, by = $('sortby').value;
+  const cmp = by === 'name' ? (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })
+    : by === 'added' ? () => 0 : (a, b) => a.date - b.date;
+  return [...docs].sort((a, b) => k * cmp(a, b) || a.id - b.id);
 }
 function render() {
   const tb = $('tbl').querySelector('tbody'); tb.innerHTML = '';
@@ -164,7 +219,7 @@ $('file').onchange = e => { addFiles(e.target.files); e.target.value = ''; };
 drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
 drop.ondragleave = () => drop.classList.remove('over');
 drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); addFiles(e.dataTransfer.files); };
-$('desc').onchange = render;
+$('desc').onchange = $('sortby').onchange = render;
 $('clear').onclick = () => { docs = []; render(); };
 $('build').onclick = build;
 </script>

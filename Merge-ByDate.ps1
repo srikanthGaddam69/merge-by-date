@@ -59,6 +59,8 @@ function AwaitAction($op) { $t = $asTaskAct.Invoke($null, @($op)); $t.Wait() }
 
 $maxDim = 2480   # ~A4 @ 300 dpi
 $imageExt = '.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tif', '.tiff'
+$wordExt = '.docx', '.doc', '.docm', '.rtf', '.odt'
+$textExt = '.txt'
 $ocrEngine = $null
 if ($Ocr) {
   $ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
@@ -131,15 +133,36 @@ foreach ($p in $Path) {
   if ($item.PSIsContainer) { $files += Get-ChildItem -LiteralPath $p -File -Recurse | Sort-Object FullName } else { $files += $item }
 }
 $outFull = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($Output)) { $Output } else { Join-Path (Get-Location).Path $Output }))
-$files = @($files | Where-Object { ($imageExt + '.pdf') -contains $_.Extension.ToLower() -and $_.FullName -ne $outFull })
-if (-not $files) { throw 'No supported files (images or PDFs) found.' }
+$files = @($files | Where-Object { ($imageExt + '.pdf' + $wordExt + $textExt) -contains $_.Extension.ToLower() -and $_.FullName -ne $outFull })
+if (-not $files) { throw 'No supported files (images, PDFs, Word documents, text) found.' }
+$word = $null
+$tmpDir = Join-Path ([IO.Path]::GetTempPath()) ('mbd_' + [guid]::NewGuid().ToString('N'))
+
+# Convert a Word/RTF/text file to a temporary PDF with Microsoft Word; returns pdf path and the document text
+function ConvertFrom-Word([string]$file) {
+  if (-not $script:word) {
+    try { $script:word = New-Object -ComObject Word.Application; $script:word.Visible = $false; $script:word.DisplayAlerts = 0 }
+    catch { throw 'Microsoft Word is required for Word/RTF/text files. Convert them to PDF first, or use the web version.' }
+    $null = New-Item -ItemType Directory -Path $tmpDir -Force
+  }
+  $doc = $script:word.Documents.Open($file, [ref]$false, [ref]$true)   # read-only
+  try {
+    [string]$pdfPath = Join-Path $tmpDir ([guid]::NewGuid().ToString('N') + '.pdf')
+    $doc.SaveAs2([ref]$pdfPath, [ref]17)   # wdFormatPDF; ExportAsFixedFormat can hang when Word is automated
+    [pscustomobject]@{ Pdf = $pdfPath; Text = $doc.Content.Text }
+  } finally { $doc.Close([ref]$false) }
+}
 
 # ---- build documents: pages + date ----
 $docs = @(); $seq = 0
 foreach ($f in $files) {
-  $pages = @(); $exif = $null
-  if ($f.Extension.ToLower() -eq '.pdf') {
-    $sf = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($f.FullName)) ([Windows.Storage.StorageFile])
+  $pages = @(); $exif = $null; $docText = ''
+  $ext = $f.Extension.ToLower(); $pdfFile = $f.FullName
+  if (($wordExt + $textExt) -contains $ext) {
+    $conv = ConvertFrom-Word $f.FullName; $pdfFile = $conv.Pdf; $docText = $conv.Text; $ext = '.pdf'
+  }
+  if ($ext -eq '.pdf') {
+    $sf = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfFile)) ([Windows.Storage.StorageFile])
     $pdf = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($sf)) ([Windows.Data.Pdf.PdfDocument])
     for ($i = 0; $i -lt $pdf.PageCount; $i++) {
       $pg = $pdf.GetPage($i)
@@ -167,6 +190,10 @@ foreach ($f in $files) {
   $date = $null; $src = ''
   $nd = Find-Dates $f.BaseName | Select-Object -First 1
   if ($nd) { $date = $nd; $src = 'filename' }
+  if (-not $date -and $docText) {
+    $td = Find-Dates $docText | Select-Object -First 1
+    if ($td) { $date = $td; $src = 'text' }
+  }
   if (-not $date -and $Ocr) {
     $txt = ($pages | Where-Object { $_.Png } | ForEach-Object { Get-OcrText $_.Png }) -join "`n"
     $od = Find-Dates $txt | Select-Object -First 1
@@ -177,6 +204,8 @@ foreach ($f in $files) {
   $seq++
   $docs += [pscustomobject]@{ Seq = $seq; File = $f.Name; Date = $date; Source = $src; Modified = $f.LastWriteTime; Pages = $pages }
 }
+if ($word) { $word.Quit([ref]$false); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($word) }
+if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
 
 switch ($SortBy) {
   'Auto'     { $docs = $docs | Sort-Object Date, Seq -Descending:$Descending }
@@ -220,4 +249,9 @@ for ($k = 1; $k -lt $total; $k++) { Put ('{0:D10} 00000 n `n' -f $offsets[$k]) }
 Put "trailer`n<< /Size $total /Root 1 0 R >>`nstartxref`n$xref`n%%EOF"
 [IO.File]::WriteAllBytes($outFull, $ms.ToArray())
 Write-Host "Wrote $outFull ($cnt pages)"
+
+
+
+
+
 
