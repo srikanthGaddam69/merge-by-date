@@ -1,5 +1,10 @@
 # merge-by-date
 
+## Web version (no install)
+**https://srikanthgaddam69.github.io/merge-by-date/** – drop in photos, scans and PDFs, check or edit the detected dates, and download one merged PDF. Runs entirely in your browser; nothing is uploaded. (`index.html`)
+
+## PowerShell version (Windows)
+
 Merge any mix of images (jpg, png, bmp, gif, tif) and PDFs into **one PDF, ordered by date**.
 Windows only, no installs: runs on built-in Windows PowerShell 5.1.
 

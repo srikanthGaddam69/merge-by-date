@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Merge by date – images &amp; PDFs into one PDF</title>
+<style>
+  body{font:15px system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;color:#1f2328}
+  h1{font-size:1.5rem}
+  #drop{border:2px dashed #8c959f;border-radius:8px;padding:2rem;text-align:center;cursor:pointer;background:#f6f8fa}
+  #drop.over{background:#ddf4ff;border-color:#0969da}
+  .opts{margin:1rem 0;display:flex;gap:1.5rem;flex-wrap:wrap;align-items:center}
+  table{width:100%;border-collapse:collapse;margin:1rem 0}
+  th,td{padding:.4rem;border-bottom:1px solid #d0d7de;text-align:left;vertical-align:middle}
+  td img{height:48px;border:1px solid #d0d7de}
+  button{font:inherit;padding:.5rem 1rem;border-radius:6px;border:1px solid #d0d7de;background:#f6f8fa;cursor:pointer}
+  button.primary{background:#1f883d;color:#fff;border-color:#1f883d}
+  button:disabled{opacity:.5;cursor:default}
+  #status{color:#57606a;margin:.5rem 0}
+  small{color:#57606a}
+</style>
+</head>
+<body>
+<h1>Merge by date</h1>
+<p>Combine photos, scans and PDFs into <b>one PDF ordered by date</b>. Everything runs in your browser – no files are uploaded.</p>
+
+<div id="drop">Drop files here or click to choose (JPG, PNG, WebP, GIF, BMP, PDF)</div>
+<input id="file" type="file" multiple accept="image/*,application/pdf" hidden>
+
+<div class="opts">
+  <label><input type="checkbox" id="ocr" checked> Read dates from document text (OCR, slower)</label>
+  <label><input type="checkbox" id="desc"> Newest first</label>
+  <button id="clear">Clear</button>
+</div>
+
+<div id="status"></div>
+<table id="tbl" hidden>
+  <thead><tr><th>Order</th><th>Preview</th><th>File</th><th>Pages</th><th>Date (editable)</th><th>Source</th><th></th></tr></thead>
+  <tbody></tbody>
+</table>
+<button id="build" class="primary" disabled>Download merged PDF</button>
+<p><small>Date priority: date in file name → date read from the document (OCR; first plausible date, 2000 or later, not in the future) → last-modified time. Edit any date to fix the order. Pages are rasterised, so text in input PDFs is not selectable in the output.</small></p>
+
+<script src="https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+const MAX = 2480;
+const MONTHS = {JAN:1,FEB:2,MAR:3,APR:4,MAY:5,JUN:6,JUL:7,AUG:8,SEP:9,OCT:10,NOV:11,DEC:12};
+const $ = id => document.getElementById(id);
+let docs = [], seq = 0, ocrWorker = null;
+
+function mkDate(y, m, d) {
+  y = +y; m = +m; d = +d; if (y < 100) y += 2000;
+  const dt = new Date(y, m - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return null;
+  return y >= 2000 && dt <= new Date() ? dt : null;
+}
+function findDates(t) {
+  const r = [];
+  const add = (re, f) => { for (const m of t.matchAll(re)) { const d = f(m); if (d) r.push({ i: m.index, d }); } };
+  add(/(?<!\d)(20\d\d)[-\/.](\d{1,2})[-\/.](\d{1,2})(?!\d)/g, m => mkDate(m[1], m[2], m[3]));
+  add(/(?<!\d)(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{4}|\d{2})(?!\d)/g, m => mkDate(m[3], m[2], m[1]));
+  add(/(?<!\d)(\d{1,2})[\s-]?([A-Za-z]{3})[A-Za-z]*[\s-]?(\d{4}|\d{2})(?!\d)/g, m => MONTHS[m[2].toUpperCase()] && mkDate(m[3], MONTHS[m[2].toUpperCase()], m[1]));
+  add(/(?<!\d)(20\d\d)(\d\d)(\d\d)(?!\d)/g, m => mkDate(m[1], m[2], m[3]));
+  return r.sort((a, b) => a.i - b.i).map(x => x.d);
+}
+const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+function toCanvas(src, w, h) {
+  const s = Math.min(1, MAX / Math.max(w, h));
+  const c = document.createElement('canvas');
+  c.width = Math.round(w * s); c.height = Math.round(h * s);
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(src, 0, 0, c.width, c.height);
+  return c;
+}
+async function readPages(file) {
+  const pages = [];
+  if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
+    const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const p = await pdf.getPage(i);
+      const base = p.getViewport({ scale: 1 });
+      const vp = p.getViewport({ scale: MAX / Math.max(base.width, base.height) });
+      const c = document.createElement('canvas'); c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+      const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+      await p.render({ canvasContext: g, viewport: vp }).promise;
+      pages.push(c);
+    }
+  } else {
+    const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    pages.push(toCanvas(bmp, bmp.width, bmp.height));
+  }
+  return pages;
+}
+async function ocrText(canvas) {
+  if (!ocrWorker) ocrWorker = await Tesseract.createWorker('eng');
+  return (await ocrWorker.recognize(canvas)).data.text;
+}
+
+async function addFiles(list) {
+  const useOcr = $('ocr').checked;
+  const files = [...list].filter(f => f.type.startsWith('image/') || f.type === 'application/pdf' || /\.pdf$/i.test(f.name));
+  for (let n = 0; n < files.length; n++) {
+    const f = files[n];
+    $('status').textContent = `Reading ${f.name} (${n + 1}/${files.length})…`;
+    try {
+      const pages = await readPages(f);
+      let date = findDates(f.name)[0], source = 'filename';
+      if (!date && useOcr) {
+        $('status').textContent = `OCR ${f.name} (${n + 1}/${files.length})…`;
+        date = findDates(await ocrText(pages[0]))[0]; source = 'ocr';
+      }
+      if (!date) { date = new Date(f.lastModified); source = 'modified'; }
+      docs.push({ id: ++seq, name: f.name, pages, date, source, thumb: pages[0].toDataURL('image/jpeg', 0.3) });
+    } catch (e) { alert(`Could not read ${f.name}: ${e.message}`); }
+  }
+  $('status').textContent = '';
+  render();
+}
+function sorted() {
+  const k = $('desc').checked ? -1 : 1;
+  return [...docs].sort((a, b) => k * (a.date - b.date) || a.id - b.id);
+}
+function render() {
+  const tb = $('tbl').querySelector('tbody'); tb.innerHTML = '';
+  sorted().forEach((d, i) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${i + 1}</td><td><img src="${d.thumb}"></td><td></td><td>${d.pages.length}</td>
+      <td><input type="date"></td><td>${d.source}</td><td><button>Remove</button></td>`;
+    tr.children[2].textContent = d.name;
+    const inp = tr.querySelector('input'); inp.value = iso(d.date);
+    inp.onchange = () => { if (inp.value) { const [y, m, dd] = inp.value.split('-'); d.date = new Date(+y, m - 1, +dd); d.source = 'manual'; render(); } };
+    tr.querySelector('button').onclick = () => { docs = docs.filter(x => x !== d); render(); };
+    tb.appendChild(tr);
+  });
+  $('tbl').hidden = !docs.length; $('build').disabled = !docs.length;
+}
+async function build() {
+  $('build').disabled = true;
+  const out = await PDFLib.PDFDocument.create();
+  const W = 595, H = 842, M = 20;
+  let n = 0, total = docs.reduce((a, d) => a + d.pages.length, 0);
+  for (const d of sorted()) for (const c of d.pages) {
+    $('status').textContent = `Building PDF… ${++n}/${total}`;
+    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
+    const img = await out.embedJpg(await blob.arrayBuffer());
+    const s = Math.min((W - 2 * M) / c.width, (H - 2 * M) / c.height);
+    const w = c.width * s, h = c.height * s;
+    out.addPage([W, H]).drawImage(img, { x: (W - w) / 2, y: (H - h) / 2, width: w, height: h });
+  }
+  const url = URL.createObjectURL(new Blob([await out.save()], { type: 'application/pdf' }));
+  const a = Object.assign(document.createElement('a'), { href: url, download: 'merged.pdf' });
+  a.click(); setTimeout(() => URL.revokeObjectURL(url), 10000);
+  $('status').textContent = `Done – ${total} pages.`; $('build').disabled = false;
+}
+
+const drop = $('drop');
+drop.onclick = () => $('file').click();
+$('file').onchange = e => { addFiles(e.target.files); e.target.value = ''; };
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); addFiles(e.dataTransfer.files); };
+$('desc').onchange = render;
+$('clear').onclick = () => { docs = []; render(); };
+$('build').onclick = build;
+</script>
+</body>
+</html>
